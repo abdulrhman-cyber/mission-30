@@ -1,6 +1,6 @@
 import { requireRole } from "@/lib/auth";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
-import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { ParentEncouragementClient } from "@/components/parent/parent-encouragement-client";
 import type { EncouragementMessage } from "@/types/database";
 
 export default async function ParentEncouragementPage() {
@@ -8,37 +8,40 @@ export default async function ParentEncouragementPage() {
   const supabase = await createServerSupabaseClient();
   if (!supabase) return null;
 
-  const { data } = await supabase
-    .from("encouragement_messages")
-    .select("*")
-    .eq("parent_id", profile.id)
-    .order("created_at", { ascending: false })
-    .limit(30);
+  const [messagesRes, activeLinkRes] = await Promise.all([
+    supabase
+      .from("encouragement_messages")
+      .select("*")
+      .eq("parent_id", profile.id)
+      .order("created_at", { ascending: false })
+      .limit(30),
+    supabase
+      .from("parent_student_links")
+      .select("student_id")
+      .eq("parent_id", profile.id)
+      .eq("status", "active")
+      .limit(1)
+      .maybeSingle(),
+  ]);
 
-  const messages = (data as EncouragementMessage[] | null) ?? [];
+  let linkedStudentName: string | null = null;
+  const linkedStudentId = activeLinkRes.data?.student_id ?? null;
+
+  if (linkedStudentId) {
+    const { data: studentProfile } = await supabase
+      .from("profiles")
+      .select("full_name")
+      .eq("id", linkedStudentId)
+      .maybeSingle();
+    linkedStudentName = studentProfile?.full_name ?? null;
+  }
 
   return (
-    <div className="space-y-5">
-      <h1 className="text-2xl font-bold text-[var(--text-primary)]">رسائل التشجيع المرسلة</h1>
-      <Card>
-        <CardHeader>
-          <h2 className="text-base font-bold text-[var(--text-primary)]">السجل</h2>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {messages.length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)]">لم يتم إرسال رسائل تشجيعية بعد. يمكنك إرسالها من النظرة العامة.</p>
-          ) : (
-            messages.map((m) => (
-              <div key={m.id} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-page)]/60 p-4">
-                <p className="text-sm text-[var(--text-primary)]">{m.message}</p>
-                <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
-                  {new Date(m.created_at).toLocaleString()}
-                </p>
-              </div>
-            ))
-          )}
-        </CardContent>
-      </Card>
-    </div>
+    <ParentEncouragementClient
+      parentId={profile.id}
+      linkedStudentId={linkedStudentId}
+      linkedStudentName={linkedStudentName}
+      initialMessages={(messagesRes.data as EncouragementMessage[] | null) ?? []}
+    />
   );
 }
