@@ -1,0 +1,693 @@
+-- =============================================================================
+-- MISSION 30 - 0003_functions_and_rollover.sql
+-- Secure transactional RPC functions
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- 1. COMPLETE ONBOARDING (never allows super_admin self-assignment)
+-- -----------------------------------------------------------------------------
+create or replace function public.complete_onboarding(
+  p_role public.user_role,
+  p_full_name text,
+  p_locale text default 'ar'
+)
+returns public.profiles
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_email text;
+  v_avatar text;
+  v_profile public.profiles;
+begin
+  if v_uid is null then
+    raise exception 'Authentication required';
+  end if;
+
+  if p_role not in ('student', 'parent') then
+    raise exception 'Invalid role selection. Administrator accounts cannot be self-assigned.';
+  end if;
+
+  if p_locale not in ('ar', 'en') then
+    p_locale := 'ar';
+  end if;
+
+  select * into v_profile from public.profiles where id = v_uid;
+  if found then
+    return v_profile;
+  end if;
+
+  select email, raw_user_meta_data ->> 'avatar_url'
+    into v_email, v_avatar
+  from auth.users
+  where id = v_uid;
+
+  insert into public.profiles (id, email, full_name, avatar_url, role, locale)
+  values (
+    v_uid,
+    coalesce(v_email, v_uid::text || '@unknown.local'),
+    coalesce(nullif(trim(p_full_name), ''), split_part(coalesce(v_email, 'User'), '@', 1)),
+    v_avatar,
+    p_role,
+    p_locale
+  )
+  returning * into v_profile;
+
+  if p_role = 'student' then
+    insert into public.students (id) values (v_uid) on conflict (id) do nothing;
+  elsif p_role = 'parent' then
+    insert into public.parents (id) values (v_uid) on conflict (id) do nothing;
+  end if;
+
+  insert into public.notification_preferences (user_id) values (v_uid) on conflict (user_id) do nothing;
+
+  insert into public.activity_logs (actor_id, entity_type, entity_id, action, summary)
+  values (v_uid, 'profile', v_uid, 'onboarding_completed', 'Account onboarded as ' || p_role::text);
+
+  return v_profile;
+end;
+$$;
+
+-- -----------------------------------------------------------------------------
+-- 2. CLONE MASTER PLAN FOR STUDENT (independent copy)
+-- -----------------------------------------------------------------------------
+create or replace function public.clone_master_plan_for_student(
+  p_plan_id uuid,
+  p_start_date date default current_date
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_plan public.study_plans;
+  v_assignment_id uuid;
+  v_day record;
+  v_new_day_id uuid;
+begin
+  if v_uid is null then
+    raise exception 'Authentication required';
+  end if;
+
+  if not exists (
+    select 1 from public.profiles
+    where id = v_uid and role = 'student' and status = 'active'
+  ) then
+    raise exception 'Only active students can start a study plan';
+  end if;
+
+  select * into v_plan
+  from public.study_plans
+  where id = p_plan_id and status = 'published';
+
+  if not found then
+    raise exception 'Published study plan not found';
+  end if;
+
+  -- Deactivate any previous active plan assignment (preserves history)
+  update public.student_plan_assignments
+  set is_active = false
+  where student_id = v_uid and is_active = true;
+
+  insert into public.student_plan_assignments (
+    student_id,
+    source_plan_id,
+    source_version_number,
+    title_ar,
+    title_en,
+    start_date,
+    current_day_number,
+    total_days,
+    is_active
+  )
+  values (
+    v_uid,
+    v_plan.id,
+    v_plan.current_version_number,
+    v_plan.title_ar,
+    v_plan.title_en,
+    coalesce(p_start_date, current_date),
+    1,
+    v_plan.total_days,
+    true
+  )
+  returning id into v_assignment_id;
+
+  for v_day in
+    select * from public.plan_days
+    where plan_id = v_plan.id
+    order by day_number asc
+  loop
+    insert into public.student_plan_days (
+      assignment_id,
+      student_id,
+      day_number,
+      title_ar,
+      title_en,
+      is_rest_day,
+      is_major_day
+    )
+    values (
+      v_assignment_id,
+      v_uid,
+      v_day.day_number,
+      v_day.title_ar,
+      v_day.title_en,
+      v_day.is_rest_day,
+      v_day.is_major_day
+    )
+    returning id into v_new_day_id;
+
+    insert into public.tasks (
+      assignment_id,
+      student_id,
+      day_id,
+      day_number,
+      source_template_id,
+      subject_id,
+      title,
+      description,
+      kind,
+      priority,
+      status,
+      estimated_minutes,
+      position,
+      is_personal,
+      original_day_number,
+      needs_admin_verification
+    )
+    select
+      v_assignment_id,
+      v_uid,
+      v_new_day_id,
+      v_day.day_number,
+      tt.id,
+      tt.subject_id,
+      tt.title_ar,
+      tt.description,
+      tt.kind,
+      tt.priority,
+      'pending',
+      tt.estimated_minutes,
+      tt.position,
+      false,
+      v_day.day_number,
+      tt.needs_admin_verification
+    from public.task_templates tt
+    where tt.plan_day_id = v_day.id
+    order by tt.position asc;
+  end loop;
+
+  insert into public.activity_logs (
+    actor_id, subject_student_id, entity_type, entity_id, action, summary, metadata
+  )
+  values (
+    v_uid, v_uid, 'student_plan_assignment', v_assignment_id, 'plan_started',
+    'Started study plan: ' || v_plan.title_en,
+    jsonb_build_object('plan_id', v_plan.id, 'start_date', coalesce(p_start_date, current_date))
+  );
+
+  return v_assignment_id;
+end;
+$$;
+
+-- -----------------------------------------------------------------------------
+-- 3. SMART TRANSACTIONAL DAY ROLLOVER
+-- Moves unfinished tasks from current day to next day, shifts next day's
+-- existing tasks after them, appends a new day at the end, records a full
+-- snapshot for Undo, and enforces idempotency.
+-- -----------------------------------------------------------------------------
+create or replace function public.rollover_student_day(
+  p_assignment_id uuid,
+  p_idempotency_key text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_assignment public.student_plan_assignments;
+  v_existing public.rollover_operations;
+  v_current_day integer;
+  v_next_day integer;
+  v_new_last_day integer;
+  v_next_day_id uuid;
+  v_new_last_day_id uuid;
+  v_moved_ids uuid[] := '{}';
+  v_moved_count integer := 0;
+  v_snapshot jsonb;
+  v_op_id uuid;
+begin
+  if v_uid is null then
+    raise exception 'Authentication required';
+  end if;
+
+  if p_idempotency_key is null or char_length(trim(p_idempotency_key)) < 6 then
+    raise exception 'Valid idempotency key is required';
+  end if;
+
+  -- Check idempotency first
+  select * into v_existing
+  from public.rollover_operations
+  where assignment_id = p_assignment_id and idempotency_key = p_idempotency_key;
+
+  if found then
+    return jsonb_build_object(
+      'operation_id', v_existing.id,
+      'from_day', v_existing.from_day_number,
+      'to_day', v_existing.to_day_number,
+      'moved_count', v_existing.moved_task_count,
+      'new_day_number', v_existing.new_day_number,
+      'idempotent_replay', true
+    );
+  end if;
+
+  -- Lock assignment row to prevent concurrent rollovers
+  select * into v_assignment
+  from public.student_plan_assignments
+  where id = p_assignment_id
+    and student_id = v_uid
+    and is_active = true
+  for update;
+
+  if not found then
+    raise exception 'Active plan assignment not found';
+  end if;
+
+  v_current_day := v_assignment.current_day_number;
+  v_next_day := v_current_day + 1;
+  v_new_last_day := v_assignment.total_days + 1;
+
+  -- Capture snapshot of unfinished tasks on current day and all tasks on next day
+  select jsonb_build_object(
+    'previous_current_day', v_current_day,
+    'previous_total_days', v_assignment.total_days,
+    'tasks', coalesce((
+      select jsonb_agg(
+        jsonb_build_object(
+          'id', t.id,
+          'day_id', t.day_id,
+          'day_number', t.day_number,
+          'position', t.position,
+          'was_rolled_over', t.was_rolled_over,
+          'rollover_count', t.rollover_count
+        )
+      )
+      from public.tasks t
+      where t.assignment_id = p_assignment_id
+        and t.deleted_at is null
+        and t.day_number in (v_current_day, v_next_day)
+        and (t.day_number = v_next_day or t.status <> 'completed')
+    ), '[]'::jsonb)
+  ) into v_snapshot;
+
+  -- Ensure next day exists
+  select id into v_next_day_id
+  from public.student_plan_days
+  where assignment_id = p_assignment_id and day_number = v_next_day;
+
+  if v_next_day_id is null then
+    insert into public.student_plan_days (
+      assignment_id, student_id, day_number, title_ar, title_en
+    )
+    values (
+      p_assignment_id, v_uid, v_next_day,
+      'اليوم ' || v_next_day, 'Day ' || v_next_day
+    )
+    returning id into v_next_day_id;
+  end if;
+
+  -- Identify unfinished tasks on current day (keep completed tasks untouched!)
+  select coalesce(array_agg(id order by position asc, created_at asc), '{}')
+    into v_moved_ids
+  from public.tasks
+  where assignment_id = p_assignment_id
+    and day_number = v_current_day
+    and status not in ('completed', 'skipped', 'archived')
+    and deleted_at is null;
+
+  v_moved_count := coalesce(array_length(v_moved_ids, 1), 0);
+
+  -- Mark current day completed if no unfinished tasks remain (or completed after rollover)
+  update public.student_plan_days
+  set is_completed = true, completed_at = timezone('utc', now())
+  where assignment_id = p_assignment_id and day_number = v_current_day;
+
+  -- Shift existing next-day tasks forward in position so rolled-over tasks appear first
+  if v_moved_count > 0 then
+    update public.tasks
+    set position = position + v_moved_count
+    where assignment_id = p_assignment_id
+      and day_number = v_next_day
+      and deleted_at is null;
+
+    -- Move unfinished tasks into next day preserving their relative order
+    with ordered_moved as (
+      select id, (row_number() over (order by position asc, created_at asc) - 1)::integer as new_pos
+      from public.tasks
+      where id = any(v_moved_ids)
+    )
+    update public.tasks t
+    set
+      day_id = v_next_day_id,
+      day_number = v_next_day,
+      position = om.new_pos,
+      was_rolled_over = true,
+      rollover_count = t.rollover_count + 1
+    from ordered_moved om
+    where t.id = om.id;
+
+    -- Log task history entries
+    insert into public.task_history (
+      task_id, student_id, assignment_id, actor_id, action, from_day, to_day, details
+    )
+    select
+      u.task_id, v_uid, p_assignment_id, v_uid, 'rolled_over', v_current_day, v_next_day,
+      jsonb_build_object('idempotency_key', p_idempotency_key)
+    from unnest(v_moved_ids) as u(task_id);
+  end if;
+
+  -- Create a new day at the end of the plan only when tasks actually rolled over
+  if v_moved_count > 0 then
+    insert into public.student_plan_days (
+      assignment_id, student_id, day_number, title_ar, title_en
+    )
+    values (
+      p_assignment_id, v_uid, v_new_last_day,
+      'اليوم ' || v_new_last_day || ' (مضاف)', 'Day ' || v_new_last_day || ' (Extended)'
+    )
+    returning id into v_new_last_day_id;
+
+    update public.student_plan_assignments
+    set
+      current_day_number = v_next_day,
+      total_days = v_new_last_day
+    where id = p_assignment_id;
+  else
+    v_new_last_day := v_assignment.total_days;
+    update public.student_plan_assignments
+    set current_day_number = v_next_day
+    where id = p_assignment_id;
+  end if;
+
+  insert into public.rollover_operations (
+    assignment_id, student_id, from_day_number, to_day_number,
+    moved_task_count, moved_task_ids, new_day_number, idempotency_key, snapshot_json
+  )
+  values (
+    p_assignment_id, v_uid, v_current_day, v_next_day,
+    v_moved_count, v_moved_ids, v_new_last_day, p_idempotency_key, v_snapshot
+  )
+  returning id into v_op_id;
+
+  insert into public.activity_logs (
+    actor_id, subject_student_id, entity_type, entity_id, action, summary, metadata
+  )
+  values (
+    v_uid, v_uid, 'rollover_operation', v_op_id, 'day_rollover',
+    'Advanced from Day ' || v_current_day || ' to Day ' || v_next_day || ' (' || v_moved_count || ' tasks rolled over)',
+    jsonb_build_object('moved_count', v_moved_count, 'from_day', v_current_day, 'to_day', v_next_day)
+  );
+
+  return jsonb_build_object(
+    'operation_id', v_op_id,
+    'from_day', v_current_day,
+    'to_day', v_next_day,
+    'moved_count', v_moved_count,
+    'new_day_number', v_new_last_day,
+    'idempotent_replay', false
+  );
+end;
+$$;
+
+-- -----------------------------------------------------------------------------
+-- 4. UNDO LAST ROLLOVER OPERATION
+-- -----------------------------------------------------------------------------
+create or replace function public.undo_rollover_operation(p_operation_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_op public.rollover_operations;
+  v_prev_current_day integer;
+  v_prev_total_days integer;
+  v_task_item jsonb;
+begin
+  if v_uid is null then
+    raise exception 'Authentication required';
+  end if;
+
+  select * into v_op
+  from public.rollover_operations
+  where id = p_operation_id and student_id = v_uid
+  for update;
+
+  if not found then
+    raise exception 'Rollover operation not found';
+  end if;
+
+  if v_op.undone_at is not null then
+    raise exception 'Rollover operation has already been undone';
+  end if;
+
+  v_prev_current_day := (v_op.snapshot_json ->> 'previous_current_day')::integer;
+  v_prev_total_days := (v_op.snapshot_json ->> 'previous_total_days')::integer;
+
+  -- Restore tasks from snapshot
+  for v_task_item in select * from jsonb_array_elements(v_op.snapshot_json -> 'tasks')
+  loop
+    update public.tasks
+    set
+      day_id = (v_task_item ->> 'day_id')::uuid,
+      day_number = (v_task_item ->> 'day_number')::integer,
+      position = (v_task_item ->> 'position')::integer,
+      was_rolled_over = (v_task_item ->> 'was_rolled_over')::boolean,
+      rollover_count = (v_task_item ->> 'rollover_count')::integer
+    where id = (v_task_item ->> 'id')::uuid
+      and student_id = v_uid;
+  end loop;
+
+  -- Remove extended day if it was added and has no tasks
+  if v_op.new_day_number > v_prev_total_days then
+    delete from public.student_plan_days d
+    where d.assignment_id = v_op.assignment_id
+      and d.day_number = v_op.new_day_number
+      and not exists (
+        select 1 from public.tasks t where t.day_id = d.id and t.deleted_at is null
+      );
+  end if;
+
+  -- Revert current day completion flag and assignment counters
+  update public.student_plan_days
+  set is_completed = false, completed_at = null
+  where assignment_id = v_op.assignment_id and day_number = v_prev_current_day;
+
+  update public.student_plan_assignments
+  set
+    current_day_number = v_prev_current_day,
+    total_days = v_prev_total_days
+  where id = v_op.assignment_id and student_id = v_uid;
+
+  update public.rollover_operations
+  set undone_at = timezone('utc', now())
+  where id = v_op.id;
+
+  insert into public.activity_logs (
+    actor_id, subject_student_id, entity_type, entity_id, action, summary
+  )
+  values (
+    v_uid, v_uid, 'rollover_operation', v_op.id, 'day_rollover_undone',
+    'Undid rollover from Day ' || v_op.from_day_number || ' to Day ' || v_op.to_day_number
+  );
+
+  return jsonb_build_object(
+    'undone', true,
+    'restored_day', v_prev_current_day,
+    'restored_total_days', v_prev_total_days
+  );
+end;
+$$;
+
+-- -----------------------------------------------------------------------------
+-- 5. PARENT INVITATION CREATION, REDEMPTION & APPROVAL
+-- -----------------------------------------------------------------------------
+create or replace function public.create_parent_invitation(p_expires_hours integer default 48)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_raw_code text;
+  v_hash text;
+  v_expires_at timestamptz;
+  v_id uuid;
+begin
+  if v_uid is null then
+    raise exception 'Authentication required';
+  end if;
+
+  if not exists (select 1 from public.students where id = v_uid) then
+    raise exception 'Only students can generate parent invitation codes';
+  end if;
+
+  v_raw_code := upper(substr(encode(gen_random_bytes(5), 'hex'), 1, 8));
+  v_hash := encode(digest(v_raw_code, 'sha256'), 'hex');
+  v_expires_at := timezone('utc', now()) + make_interval(hours => greatest(1, least(p_expires_hours, 168)));
+
+  insert into public.parent_invitations (student_id, code_hash, code_preview, expires_at)
+  values (v_uid, v_hash, substr(v_raw_code, 1, 2) || '••••' || substr(v_raw_code, 7, 2), v_expires_at)
+  returning id into v_id;
+
+  return jsonb_build_object(
+    'invitation_id', v_id,
+    'code', v_raw_code,
+    'expires_at', v_expires_at
+  );
+end;
+$$;
+
+create or replace function public.redeem_parent_invitation(p_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_clean_code text := upper(regexp_replace(coalesce(p_code, ''), '[^A-Za-z0-9]', '', 'g'));
+  v_hash text;
+  v_inv public.parent_invitations;
+  v_link_id uuid;
+  v_parent_name text;
+begin
+  if v_uid is null then
+    raise exception 'Authentication required';
+  end if;
+
+  if not exists (select 1 from public.parents where id = v_uid) then
+    raise exception 'Only parent accounts can redeem invitation codes';
+  end if;
+
+  if char_length(v_clean_code) < 6 then
+    raise exception 'Invalid invitation code format';
+  end if;
+
+  v_hash := encode(digest(v_clean_code, 'sha256'), 'hex');
+
+  select * into v_inv
+  from public.parent_invitations
+  where code_hash = v_hash
+  for update;
+
+  if not found then
+    raise exception 'Invitation code not found';
+  end if;
+
+  if v_inv.revoked_at is not null then
+    raise exception 'Invitation code has been revoked';
+  end if;
+
+  if v_inv.used_at is not null then
+    raise exception 'Invitation code has already been used';
+  end if;
+
+  if v_inv.expires_at < timezone('utc', now()) then
+    raise exception 'Invitation code has expired';
+  end if;
+
+  update public.parent_invitations
+  set used_at = timezone('utc', now()), used_by_parent_id = v_uid
+  where id = v_inv.id;
+
+  insert into public.parent_student_links (parent_id, student_id, invitation_id, status)
+  values (v_uid, v_inv.student_id, v_inv.id, 'pending')
+  on conflict (parent_id, student_id)
+  do update set
+    invitation_id = v_inv.id,
+    status = 'pending',
+    revoked_at = null,
+    updated_at = timezone('utc', now())
+  returning id into v_link_id;
+
+  select full_name into v_parent_name from public.profiles where id = v_uid;
+
+  insert into public.notifications (user_id, type, title, body, href)
+  values (
+    v_inv.student_id,
+    'parent_request',
+    'طلب ربط حساب ولي أمر',
+    coalesce(v_parent_name, 'ولي أمر') || ' يطلب متابعة تقدمك الدراسي.',
+    '/student/settings'
+  );
+
+  return jsonb_build_object(
+    'link_id', v_link_id,
+    'status', 'pending'
+  );
+end;
+$$;
+
+create or replace function public.respond_to_parent_link(
+  p_link_id uuid,
+  p_approve boolean
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_link public.parent_student_links;
+  v_student_name text;
+begin
+  if v_uid is null then
+    raise exception 'Authentication required';
+  end if;
+
+  select * into v_link
+  from public.parent_student_links
+  where id = p_link_id and student_id = v_uid
+  for update;
+
+  if not found then
+    raise exception 'Connection request not found';
+  end if;
+
+  update public.parent_student_links
+  set
+    status = case when p_approve then 'active'::public.link_status else 'rejected'::public.link_status end,
+    approved_at = case when p_approve then timezone('utc', now()) else null end,
+    revoked_at = case when p_approve then null else timezone('utc', now()) end
+  where id = v_link.id;
+
+  select full_name into v_student_name from public.profiles where id = v_uid;
+
+  if p_approve then
+    insert into public.notifications (user_id, type, title, body, href)
+    values (
+      v_link.parent_id,
+      'parent_approved',
+      'تمت الموافقة على الربط',
+      'وافق ' || coalesce(v_student_name, 'الطالب') || ' على ربط حسابك.',
+      '/parent'
+    );
+  end if;
+
+  return jsonb_build_object(
+    'link_id', v_link.id,
+    'status', case when p_approve then 'active' else 'rejected' end
+  );
+end;
+$$;
