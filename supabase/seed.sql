@@ -54,6 +54,8 @@ begin
   on conflict (slug) do update set
     title_ar = excluded.title_ar,
     title_en = excluded.title_en,
+    description_ar = excluded.description_ar,
+    description_en = excluded.description_en,
     total_days = excluded.total_days,
     status = 'published'
   returning id into v_plan_id;

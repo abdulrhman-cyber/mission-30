@@ -46,12 +46,21 @@ export function StudentSettingsClient({
     try {
       const supabase = createClient();
       const { data, error } = await supabase.rpc("create_parent_invitation", { p_expires_hours: 48 });
-      if (error) throw error;
+      if (error) {
+        toast(error.message, "error");
+        return;
+      }
       const result = data as { code: string; expires_at: string };
       setGeneratedCode({ code: result.code, expiresAt: result.expires_at });
       toast(locale === "ar" ? "تم إنشاء رمز دعوة آمن." : "Secure invitation code generated.", "success");
     } catch (err) {
-      toast(err instanceof Error ? err.message : "Failed to generate code", "error");
+      const msg =
+        err instanceof Error
+          ? err.message
+          : typeof err === "object" && err !== null && "message" in err
+            ? String((err as { message: unknown }).message)
+            : "Failed to generate code";
+      toast(msg, "error");
     } finally {
       setGenerating(false);
     }

@@ -524,7 +524,7 @@ create or replace function public.create_parent_invitation(p_expires_hours integ
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_uid uuid := auth.uid();
@@ -561,7 +561,7 @@ create or replace function public.redeem_parent_invitation(p_code text)
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_uid uuid := auth.uid();
