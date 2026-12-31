@@ -4,6 +4,7 @@ import { ParentDashboardClient } from "@/components/parent/parent-dashboard-clie
 import type {
   ActivityLog,
   ParentStudentLink,
+  Profile,
   StudentPlanAssignment,
   StudentPlanDay,
   Subject,
@@ -17,11 +18,30 @@ export default async function ParentDashboardPage() {
 
   const { data: linkData } = await supabase
     .from("parent_student_links")
-    .select("*, student_profile:profiles!parent_student_links_student_id_fkey(id, full_name, email, avatar_url)")
+    .select("*")
     .eq("parent_id", profile.id)
     .order("created_at", { ascending: false });
 
-  const links = (linkData as ParentStudentLink[] | null) ?? [];
+  const rawLinks = (linkData as ParentStudentLink[] | null) ?? [];
+  const studentIds = Array.from(new Set(rawLinks.map((l) => l.student_id)));
+  let studentProfileMap = new Map<string, Pick<Profile, "id" | "full_name" | "email" | "avatar_url">>();
+
+  if (studentIds.length > 0) {
+    const { data: studentProfiles } = await supabase
+      .from("profiles")
+      .select("id, full_name, email, avatar_url")
+      .in("id", studentIds);
+    studentProfileMap = new Map(
+      ((studentProfiles as Pick<Profile, "id" | "full_name" | "email" | "avatar_url">[] | null) ?? []).map(
+        (p) => [p.id, p]
+      )
+    );
+  }
+
+  const links: ParentStudentLink[] = rawLinks.map((link) => ({
+    ...link,
+    student_profile: studentProfileMap.get(link.student_id) ?? null,
+  }));
   const activeLink = links.find((l) => l.status === "active");
 
   if (!activeLink) {

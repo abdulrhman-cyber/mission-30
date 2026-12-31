@@ -11,7 +11,7 @@ export default async function ParentReportsPage() {
 
   const { data: activeLink } = await supabase
     .from("parent_student_links")
-    .select("student_id, student_profile:profiles!parent_student_links_student_id_fkey(full_name)")
+    .select("student_id")
     .eq("parent_id", profile.id)
     .eq("status", "active")
     .maybeSingle();
